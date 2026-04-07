@@ -1,0 +1,5 @@
+{
+  "name": "Impact Job Scraper",
+  "description": "Scrapes job listings from organizations in the Greater Good Studio database and exports them to CSV.",
+  "requestFramePermissions": []
+}
