@@ -1,11 +1,7 @@
 import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { Search, Download, Loader2, ExternalLink, CheckCircle2, AlertCircle, Trash2, Plus, Globe } from "lucide-react";
-import { GoogleGenAI } from "@google/genai";
 import { INITIAL_ORGANIZATIONS } from "./constants";
-
-// Initialize Gemini
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
 
 interface Organization {
   name: string;
@@ -40,6 +36,7 @@ export default function App() {
   const [results, setResults] = useState<ScrapeResult[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [currentScrapingOrg, setCurrentScrapingOrg] = useState<string | null>(null);
+  const [showOnlyWithJobs, setShowOnlyWithJobs] = useState(false);
 
   const fetchOrganizations = async () => {
     setIsFetchingOrgs(true);
@@ -162,30 +159,98 @@ export default function App() {
       const parser = new DOMParser();
       const doc = parser.parseFromString(html, "text/html");
       
-      // Clean up
-      doc.querySelectorAll("script, style, nav, footer, header, svg").forEach(el => el.remove());
-      const cleanText = doc.body.innerText.substring(0, 15000);
+      // Clean up unnecessary elements to focus on content
+      doc.querySelectorAll("script, style, nav, footer, header, svg, iframe, noscript").forEach(el => el.remove());
 
-      const prompt = `Extract job listings from the following text for the organization "${orgName}". 
-      Return ONLY a JSON array of objects with keys: title, location, type (full-time/part-time), and link.
-      Include the full URL for the link if possible.
-      If no jobs are found, return an empty array [].
-      
-      Text:
-      ${cleanText}`;
+      const jobs: Job[] = [];
+      const seenLinks = new Set<string>();
 
-      const result = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
-        contents: prompt
-      });
-      
-      const text = result.text;
-      const jsonMatch = text.match(/\[[\s\S]*\]/);
-      if (jsonMatch) {
-        const jobs = JSON.parse(jsonMatch[0]);
-        return jobs.map((j: any) => ({ ...j, org: orgName }));
+      // 1. Check for common job board patterns (Greenhouse, Lever, etc.)
+      const jobContainers = doc.querySelectorAll([
+        ".opening", ".posting", ".job-post", ".job-listing", ".career-item", 
+        "[class*='job-']", "[id*='job-']", ".jobs-list li", "tr.job",
+        ".resumator-job-view", ".job-row"
+      ].join(","));
+
+      if (jobContainers.length > 0) {
+        jobContainers.forEach(container => {
+          const linkEl = container.querySelector("a");
+          if (!linkEl) return;
+
+          let link = linkEl.getAttribute("href") || "";
+          if (link && !link.startsWith("http")) {
+            try {
+              const base = new URL(url).origin;
+              link = new URL(link, base).href;
+            } catch (e) { /* ignore */ }
+          }
+
+          if (seenLinks.has(link)) return;
+          seenLinks.add(link);
+
+          // Try to find title
+          const titleEl = container.querySelector("h1, h2, h3, h4, h5, strong, .title, [class*='title']");
+          const title = titleEl?.textContent?.trim() || linkEl.textContent?.trim() || "Untitled Position";
+
+          // Try to find location/type
+          const text = container.textContent || "";
+          const locationMatch = text.match(/(Remote|Hybrid|On-site|[\w\s]+, \w{2})/i);
+          const typeMatch = text.match(/(Full-time|Part-time|Contract|Internship)/i);
+
+          jobs.push({
+            org: orgName,
+            title,
+            link,
+            location: locationMatch ? locationMatch[0] : "Check website",
+            type: typeMatch ? typeMatch[0] : "Not specified"
+          });
+        });
       }
-      return [];
+
+      // 2. Fallback: Look for any links that look like job applications
+      if (jobs.length === 0) {
+        const allLinks = Array.from(doc.querySelectorAll("a"));
+        allLinks.forEach(linkEl => {
+          const href = linkEl.getAttribute("href") || "";
+          const text = linkEl.textContent?.trim() || "";
+          
+          // Heuristic for job links
+          const isJobLink = /jobs\/|careers\/|apply|opening|position/i.test(href) || 
+                           /apply|view job|details|open position/i.test(text);
+
+          if (isJobLink && href.length > 5 && !seenLinks.has(href)) {
+            let fullHref = href;
+            if (!href.startsWith("http")) {
+              try {
+                const base = new URL(url).origin;
+                fullHref = new URL(href, base).href;
+              } catch (e) { return; }
+            }
+
+            if (seenLinks.has(fullHref)) return;
+            seenLinks.add(fullHref);
+
+            // Look for a nearby title (often the link text itself or a parent heading)
+            let title = text;
+            if (title.length < 3 || /apply|details|view/i.test(title)) {
+              const heading = linkEl.closest("div, section, li")?.querySelector("h1, h2, h3, h4, strong");
+              if (heading) title = heading.textContent?.trim() || title;
+            }
+
+            if (title.length > 3) {
+              jobs.push({
+                org: orgName,
+                title,
+                link: fullHref,
+                location: "Check website",
+                type: "Not specified"
+              });
+            }
+          }
+        });
+      }
+
+      return jobs;
     } catch (e) {
       console.error(`Error scraping ${orgName}:`, e);
       return [];
@@ -442,9 +507,21 @@ export default function App() {
             )}
 
             <div className="bg-white rounded-3xl p-8 shadow-sm border border-neutral-200 min-h-[600px] flex flex-col">
-              <div className="flex items-center justify-between mb-8">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-8 gap-4">
                 <h2 className="text-2xl font-bold">Job Listings</h2>
-                <div className="flex items-center gap-4">
+                <div className="flex flex-wrap items-center gap-4">
+                  <div className="flex items-center gap-2 bg-neutral-50 px-3 py-1.5 rounded-xl border border-neutral-100">
+                    <input
+                      type="checkbox"
+                      id="filterJobs"
+                      className="w-4 h-4 accent-neutral-900 cursor-pointer"
+                      checked={showOnlyWithJobs}
+                      onChange={(e) => setShowOnlyWithJobs(e.target.checked)}
+                    />
+                    <label htmlFor="filterJobs" className="text-sm font-semibold cursor-pointer select-none">
+                      Only with jobs
+                    </label>
+                  </div>
                   <div className="text-sm font-medium text-neutral-400">
                     {results.reduce((acc, r) => acc + r.jobs.length, 0)} Total Jobs
                   </div>
@@ -452,18 +529,24 @@ export default function App() {
               </div>
 
               <div className="flex-1 space-y-6">
-                {results.length === 0 && !isScraping && (
+                {results.filter(res => !showOnlyWithJobs || res.jobs.length > 0).length === 0 && !isScraping && (
                   <div className="flex flex-col items-center justify-center h-full text-neutral-300 py-32">
                     <div className="w-20 h-20 bg-neutral-50 rounded-full flex items-center justify-center mb-6">
                       <Search className="w-10 h-10 opacity-20" />
                     </div>
                     <p className="text-lg font-medium">No results to display</p>
-                    <p className="text-sm">Add organizations and click "Start Scraper" to begin.</p>
+                    <p className="text-sm">
+                      {showOnlyWithJobs && results.length > 0 
+                        ? "No organizations found with active jobs." 
+                        : "Add organizations and click 'Start Scraper' to begin."}
+                    </p>
                   </div>
                 )}
 
                 <div className="grid grid-cols-1 gap-6">
-                  {results.map((res, idx) => (
+                  {results
+                    .filter(res => !showOnlyWithJobs || res.jobs.length > 0)
+                    .map((res, idx) => (
                     <motion.div
                       key={idx}
                       initial={{ opacity: 0, y: 20 }}
